@@ -1,72 +1,113 @@
-import { GRID_HEIGHT, GRID_WIDTH, MATERIAL } from "./const";
-import { toIndex } from "./helpers";
+import {
+    GRAVITY,
+    GRID_HEIGHT,
+    GRID_WIDTH,
+    MATERIAL,
+    MAX_VELOCITY,
+} from "./const";
+import { markDirty, shuffleArray, toIndex } from "./helpers";
 
-onmessage = (e) => {
-    const buffer = e.data.buffer as ArrayBuffer;
-    const startX = e.data.startX as number;
-    const startY = e.data.startY as number;
-    const endX = e.data.endX as number;
-    const endY = e.data.endY as number;
+let viewA: Uint8Array;
+let viewB: Uint8Array;
+let velocities: Float32Array;
+let dirtyTiles: Uint8Array;
+let startX: number;
+let startY: number;
+let endX: number;
+let endY: number;
 
-    const view = new Uint8Array(buffer);
+function tick(frameCount: number) {
+    const read = frameCount % 2 === 0 ? viewA : viewB;
+    const write = frameCount % 2 === 0 ? viewB : viewA;
 
-    function tryMoveDiagonal(x: number, y: number, dx: -1 | 1): boolean {
-        const nextX = x + dx;
-        const nextY = y + 1;
+    // avoid deterministic look
+    const shuffledX = shuffleArray(
+        Array.from({ length: endX - startX }, (_, i) => startX + i),
+    );
 
-        if (nextX < 0 || nextX >= GRID_WIDTH || nextY >= GRID_HEIGHT) {
-            return false;
-        }
-
-        const diagonal = toIndex(nextX, nextY);
-        if (Atomics.compareExchange(view, diagonal, MATERIAL.Empty, MATERIAL.Sand) !== MATERIAL.Empty) {
-            return false;
-        }
-
-        const current = toIndex(x, y);
-        Atomics.store(view, current, MATERIAL.Empty);
-        return true;
-    }
-
-    function tick() {
+    for (const x of shuffledX) {
         for (let y = endY - 1; y >= startY; y--) {
-            const leftToRight = (y & 1) === 0;
-            const xStart = leftToRight ? startX : endX - 1;
-            const xEnd = leftToRight ? endX : startX - 1;
-            const xStep = leftToRight ? 1 : -1;
+            const currentIdx = toIndex(x, y);
+            if (Atomics.load(read, currentIdx) !== MATERIAL.Sand) continue;
 
-            for (let x = xStart; leftToRight ? x < xEnd : x > xEnd; x += xStep) {
-                const current = toIndex(x, y);
-                if (Atomics.load(view, current) !== MATERIAL.Sand) {
-                    continue;
-                }
+            // calculate velocity
+            let v = velocities[currentIdx] + GRAVITY;
+            if (v > MAX_VELOCITY) v = MAX_VELOCITY;
 
-                const nextY = y + 1;
+            let newX = x;
+            let newY = y;
+            let stopped = false;
+
+            // substeps for velocity (keep stepping until hit)
+            for (let _ = 1; _ <= Math.ceil(v); _++) {
+                const nextY = newY + 1;
                 if (nextY >= GRID_HEIGHT) {
-                    continue;
+                    stopped = true;
+                    break;
                 }
 
-                const bottom = toIndex(x, nextY);
-                if (Atomics.compareExchange(view, bottom, MATERIAL.Empty, MATERIAL.Sand) === MATERIAL.Empty) {
-                    Atomics.store(view, current, MATERIAL.Empty);
-                    continue;
-                }
-
-                const preferLeft = ((x + y) & 1) === 0;
-                const firstDirection: -1 | 1 = preferLeft ? -1 : 1;
-                const secondDirection: -1 | 1 = firstDirection === -1 ? 1 : -1;
-
+                const belowIdx = toIndex(newX, nextY);
                 if (
-                    tryMoveDiagonal(x, y, firstDirection) ||
-                    tryMoveDiagonal(x, y, secondDirection)
+                    // is below empty previously?
+                    Atomics.load(read, belowIdx) === MATERIAL.Empty &&
+                    // is below currently empty? no threads has claimed it?
+                    Atomics.load(write, belowIdx) === MATERIAL.Empty
                 ) {
-                    continue;
+                    newY = nextY;
+                } else {
+                    // try diagonal
+                    const dir = Math.random() < 0.5 ? 1 : -1;
+                    const diagIdx = toIndex(newX + dir, nextY);
+
+                    if (
+                        newX + dir >= 0 &&
+                        newX + dir < GRID_WIDTH &&
+                        Atomics.load(read, diagIdx) === MATERIAL.Empty &&
+                        Atomics.load(write, diagIdx) === MATERIAL.Empty
+                    ) {
+                        newX += dir;
+                        newY = nextY;
+                    } else {
+                        stopped = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        requestAnimationFrame(tick);
+            const finalIdx = toIndex(newX, newY);
+            const isMoved = finalIdx !== currentIdx;
+            if (isMoved) {
+                markDirty(dirtyTiles, x, y);
+                markDirty(dirtyTiles, newX, newY);
+            }
+
+            // write sand to new position
+            Atomics.store(write, finalIdx, MATERIAL.Sand);
+
+            // don't let other velocities affect other velocities (looks better if we dgaf)
+            velocities[finalIdx] = Math.max(v, velocities[finalIdx]);
+            // // reset velocity to 0 if we hit something, else keep speed
+            // velocities[finalIdx] = stopped ? 0 : v;
+
+            // clear old velocity if we moved
+            if (isMoved) velocities[currentIdx] = 0;
+        }
     }
 
-    tick();
+    postMessage("done");
+}
+
+onmessage = (e) => {
+    if (e.data.bufferA) {
+        viewA = new Uint8Array(e.data.bufferA);
+        viewB = new Uint8Array(e.data.bufferB);
+        velocities = new Float32Array(e.data.velocityBuffer);
+        dirtyTiles = new Uint8Array(e.data.dirtyTileBuffer);
+        startX = e.data.startX;
+        startY = e.data.startY;
+        endX = e.data.endX;
+        endY = e.data.endY;
+    } else if (e.data.type === "tick") {
+        tick(e.data.frameCount);
+    }
 };
