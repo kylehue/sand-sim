@@ -1,7 +1,9 @@
 <template>
-    <div ref="containerRef" class="h-screen w-screen bg-stone-900"></div>
+    <div class="flex bg-stone-900 text-white">
+        <span>{{ fps }}</span>
+        <div ref="containerRef" class="h-screen w-screen"></div>
+    </div>
 </template>
-
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, useTemplateRef, ref } from "vue";
 import * as PIXI from "pixi.js";
@@ -17,38 +19,33 @@ import {
     TILE_SIZE,
     DEBUG_DIRTY,
 } from "./const";
-import { markDirty, rgbaToWord, toIndex } from "./helpers";
-import { useCanvasMouse } from "./use-canvas-mouse";
+import { markTileAsDirty, rgbaToWord, toIndex } from "./helpers";
+import { useCanvasMouse } from "./composables/use-canvas-mouse";
+import { useFps } from "./composables/use-fps";
 import SandWorker from "./worker?worker";
 
-const workers: Worker[] = [];
-
-// buffers
-const bufferA = new SharedArrayBuffer(CELL_COUNT); // double-buffer
+// cell buffers (double-buffered)
+const bufferA = new SharedArrayBuffer(CELL_COUNT);
 const bufferB = new SharedArrayBuffer(CELL_COUNT);
 const cellTypesA = new Uint8Array(bufferA);
 const cellTypesB = new Uint8Array(bufferB);
 const velocityBuffer = new SharedArrayBuffer(CELL_COUNT * 4);
 const velocities = new Float32Array(velocityBuffer);
-const dirtyTileBuffer = new SharedArrayBuffer(TILE_COUNT);
-const dirtyTiles = new Uint8Array(dirtyTileBuffer).fill(1);
 
-const pixelBytes = new Uint8Array(CELL_COUNT * 4); // 1 channel per byte
-const pixelWords = new Uint32Array(pixelBytes.buffer); // all channels per word
+// dirty buffers (double-buffered)
+const dirtyBufferA = new SharedArrayBuffer(TILE_COUNT);
+const dirtyBufferB = new SharedArrayBuffer(TILE_COUNT);
+const dirtyTilesA = new Uint8Array(dirtyBufferA).fill(1); // start fully dirty
+const dirtyTilesB = new Uint8Array(dirtyBufferB).fill(1);
 
+// cell colors
 const palette = new Uint32Array(256);
 palette[MATERIAL.Empty] = rgbaToWord(0, 0, 0);
 palette[MATERIAL.Sand] = rgbaToWord(225, 193, 110);
 
-const app = new PIXI.Application();
-const texture = PIXI.Texture.from({
-    resource: pixelBytes,
-    width: GRID_WIDTH,
-    height: GRID_HEIGHT,
-    format: "rgba8unorm",
-});
+// component states
 const containerRef = useTemplateRef("containerRef");
-
+const { fps, updateFps } = useFps();
 const {
     mouseX,
     mouseY,
@@ -61,7 +58,42 @@ const {
 const isMouse1Down = ref(false);
 const isMouse2Down = ref(false);
 
-let frameCount = 0;
+const app = new PIXI.Application();
+const workers: Worker[] = [];
+const tileTextures: PIXI.Texture[] = [];
+const tileSprites: PIXI.Sprite[] = [];
+const tileBuffers: Uint8Array[] = [];
+const tileWords: Uint32Array[] = [];
+let phaseCounter = 0;
+
+function initTextures() {
+    for (let ty = 0; ty < TILE_ROWS; ty++) {
+        for (let tx = 0; tx < TILE_COLS; tx++) {
+            const tileIdx = toIndex(tx, ty, TILE_COLS);
+            const x0 = tx * TILE_SIZE;
+            const y0 = ty * TILE_SIZE;
+            const tileWidth = Math.min(TILE_SIZE, GRID_WIDTH - x0);
+            const tileHeight = Math.min(TILE_SIZE, GRID_HEIGHT - y0);
+            const buf = new Uint8Array(tileWidth * tileHeight * 4);
+            tileBuffers[tileIdx] = buf;
+            tileWords[tileIdx] = new Uint32Array(buf.buffer);
+            const texture = PIXI.Texture.from({
+                resource: buf,
+                width: tileWidth,
+                height: tileHeight,
+                format: "rgba8unorm",
+            });
+            const sprite = new PIXI.Sprite(texture);
+            sprite.x = x0;
+            sprite.y = y0;
+            tileTextures[tileIdx] = texture;
+            tileSprites[tileIdx] = sprite;
+        }
+    }
+    for (const s of tileSprites) {
+        app.stage.addChild(s);
+    }
+}
 
 function initWorkers() {
     const workerHeight = Math.floor(GRID_HEIGHT / WORKER_COUNT);
@@ -76,8 +108,9 @@ function initWorkers() {
         worker.postMessage({
             bufferA,
             bufferB,
+            dirtyBufferA,
+            dirtyBufferB,
             velocityBuffer,
-            dirtyTileBuffer,
             startX: 0,
             startY,
             endX: GRID_WIDTH,
@@ -88,16 +121,14 @@ function initWorkers() {
             reportsFinished++;
             if (reportsFinished === WORKER_COUNT) {
                 reportsFinished = 0;
-
-                // buffer to read from (the one that was just written)
+                // dirtyRead = the buffer workers just READ this phase (has the dirty flags for rendering)
                 const resultView =
-                    frameCount % 2 === 0 ? cellTypesB : cellTypesA;
-
-                rebuildPixelsFromCells(resultView);
-                texture.source.update();
-
-                frameCount++;
-
+                    phaseCounter % 2 === 0 ? cellTypesB : cellTypesA;
+                const dirtyRead =
+                    phaseCounter % 2 === 0 ? dirtyTilesA : dirtyTilesB;
+                rebuildPixelsFromCells(resultView, dirtyRead);
+                phaseCounter++;
+                updateFps();
                 requestAnimationFrame(tickAll);
             }
         };
@@ -107,48 +138,62 @@ function initWorkers() {
 }
 
 function tickAll() {
-    const read = frameCount % 2 === 0 ? cellTypesA : cellTypesB;
-    const write = frameCount % 2 === 0 ? cellTypesB : cellTypesA;
+    const write = phaseCounter % 2 === 0 ? cellTypesB : cellTypesA;
+    const dirtyRead = phaseCounter % 2 === 0 ? dirtyTilesA : dirtyTilesB;
+    const dirtyWrite = phaseCounter % 2 === 0 ? dirtyTilesB : dirtyTilesA;
+    dirtyWrite.fill(0);
 
-    write.fill(MATERIAL.Empty);
+    // reset dirty tiles
+    for (let ty = 0; ty < TILE_ROWS; ty++) {
+        for (let tx = 0; tx < TILE_COLS; tx++) {
+            const tileIdx = toIndex(tx, ty, TILE_COLS);
+            if (dirtyRead[tileIdx] === 0) continue;
+            const startX = tx * TILE_SIZE;
+            const startY = ty * TILE_SIZE;
+            const endX = Math.min(startX + TILE_SIZE, GRID_WIDTH);
+            const endY = Math.min(startY + TILE_SIZE, GRID_HEIGHT);
+            for (let y = startY; y < endY; y++) {
+                const rowStart = y * GRID_WIDTH;
+                write.fill(MATERIAL.Empty, rowStart + startX, rowStart + endX);
+            }
+        }
+    }
 
     if ((isMouse1Down.value || isMouse2Down.value) && isMouseInCanvas.value) {
         addSandAtMouse();
     }
-
-    workers.forEach((w) => w.postMessage({ type: "tick", frameCount }));
+    workers.forEach((w) => w.postMessage({ type: "tick", phaseCounter }));
 }
 
-function rebuildPixelsFromCells(view: Uint8Array) {
+function rebuildPixelsFromCells(view: Uint8Array, dirtyRead: Uint8Array) {
     for (let ty = 0; ty < TILE_ROWS; ty++) {
         for (let tx = 0; tx < TILE_COLS; tx++) {
-            const tileIdx = tx + ty * TILE_COLS;
-
-            const isDirty = dirtyTiles[tileIdx] === 1;
-
+            const tileIdx = toIndex(tx, ty, TILE_COLS);
+            const isDirty = dirtyRead[tileIdx] === 1;
             if (!isDirty && !DEBUG_DIRTY) continue;
 
             const startX = tx * TILE_SIZE;
             const startY = ty * TILE_SIZE;
-
             const endX = Math.min(startX + TILE_SIZE, GRID_WIDTH);
             const endY = Math.min(startY + TILE_SIZE, GRID_HEIGHT);
 
+            const tileWidth = endX - startX;
+            const words = tileWords[tileIdx];
+
             for (let y = startY; y < endY; y++) {
                 for (let x = startX; x < endX; x++) {
-                    const idx = x + y * GRID_WIDTH;
-
-                    if (DEBUG_DIRTY) {
-                        pixelWords[idx] = isDirty
-                            ? palette[view[idx]]
-                            : rgbaToWord(255, 0, 0);
-                    } else {
-                        pixelWords[idx] = palette[view[idx]];
-                    }
+                    const gridIdx = x + y * GRID_WIDTH;
+                    const localIdx = x - startX + (y - startY) * tileWidth;
+                    words[localIdx] =
+                        DEBUG_DIRTY && !isDirty
+                            ? rgbaToWord(255, 0, 0)
+                            : palette[view[gridIdx]];
                 }
             }
-
-            dirtyTiles[tileIdx] = 0;
+            tileTextures[tileIdx].source.update();
+            // clear so next frame's dirtyRead starts clean
+            // (workers are done reading this buffer for the frame so it's safe)
+            dirtyRead[tileIdx] = 0;
         }
     }
 }
@@ -166,9 +211,8 @@ function addSandAtMouse() {
             const y = centerY + j;
 
             if (x < 0 || x >= GRID_WIDTH || y < 0 || y >= GRID_HEIGHT) continue;
-
-            const idx = toIndex(x, y);
-            const prev = cellTypesA[idx]; // or view[idx], same idea
+            const idx = toIndex(x, y, GRID_WIDTH);
+            const prev = cellTypesA[idx];
             let next = prev;
 
             if (isMouse1Down.value) next = MATERIAL.Sand;
@@ -179,10 +223,11 @@ function addSandAtMouse() {
 
             cellTypesA[idx] = next;
             cellTypesB[idx] = next;
-
             velocities[idx] = 0;
 
-            markDirty(dirtyTiles, x, y);
+            // mark BOTH dirty buffers
+            markTileAsDirty(dirtyTilesA, x, y);
+            markTileAsDirty(dirtyTilesB, x, y);
         }
     }
 }
@@ -216,12 +261,8 @@ onMounted(async () => {
         isMouse2Down.value = false;
     });
 
-    texture.source.scaleMode = "nearest";
-    const sprite = new PIXI.Sprite(texture);
-
-    app.stage.addChild(sprite);
-
     initWorkers();
+    initTextures();
 });
 
 onBeforeUnmount(() => {

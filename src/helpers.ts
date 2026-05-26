@@ -1,16 +1,28 @@
 import type { TypedArray } from "pixi.js";
-import { GRID_WIDTH, TILE_COLS, TILE_SIZE } from "./const";
+import { GRID_WIDTH, TILE_COLS, TILE_ROWS, TILE_SIZE } from "./const";
 
-export function markDirty(arr: TypedArray, x: number, y: number) {
+export function markTileAsDirty(arr: TypedArray, x: number, y: number) {
     const tx = (x / TILE_SIZE) | 0;
     const ty = (y / TILE_SIZE) | 0;
 
-    const tileIdx = tx + ty * TILE_COLS;
-    arr[tileIdx] = 1;
+    // const tileIdx = tx + ty * TILE_COLS;
+    // arr[tileIdx] = 1;
+
+    // mark neighbors too (avoids buggy floating sands)
+    for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+            const nx = tx + dx;
+            const ny = ty + dy;
+            const tileIdx = toIndex(nx, ny, TILE_COLS);
+            if (nx >= 0 && nx < TILE_COLS && ny >= 0 && ny < TILE_ROWS) {
+                arr[tileIdx] = 1;
+            }
+        }
+    }
 }
 
-export function toIndex(x: number, y: number): number {
-    return y * GRID_WIDTH + x;
+export function toIndex(x: number, y: number, cols: number): number {
+    return y * cols + x;
 }
 
 export function rgbaToWord(r: number, g: number, b: number, a = 255): number {
