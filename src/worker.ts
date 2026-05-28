@@ -1,12 +1,4 @@
-import {
-    GRAVITY,
-    GRID_HEIGHT,
-    GRID_WIDTH,
-    MATERIAL,
-    MAX_VELOCITY,
-    TILE_COLS,
-    TILE_SIZE,
-} from "./const";
+import { GRAVITY, MATERIAL, MAX_VELOCITY } from "./const";
 import { markTileAsDirty, shuffleArray, toIndex } from "./helpers";
 
 let viewA: Uint8Array;
@@ -19,6 +11,11 @@ let startY: number;
 let endX: number;
 let endY: number;
 let shuffledX: number[];
+let gridWidth: number;
+let gridHeight: number;
+let tileSize: number;
+let tileRows: number;
+let tileCols: number;
 
 function tick(phaseCounter: number) {
     const read = phaseCounter % 2 === 0 ? viewA : viewB;
@@ -31,15 +28,15 @@ function tick(phaseCounter: number) {
     for (let x of shuffledX) {
         for (let y = endY - 1; y >= startY; y--) {
             // skip entire tile column if clean
-            const tx = Math.floor(x / TILE_SIZE);
-            const ty = Math.floor(y / TILE_SIZE);
-            const tileIdx = toIndex(tx, ty, TILE_COLS);
+            const tx = Math.floor(x / tileSize);
+            const ty = Math.floor(y / tileSize);
+            const tileIdx = toIndex(tx, ty, tileCols);
             if (dirtyRead[tileIdx] === 0) {
-                y = ty * TILE_SIZE; // after y-- lands at tile top - 1
+                y = ty * tileSize; // after y-- lands at tile top - 1
                 continue;
             }
 
-            const currentIdx = toIndex(x, y, GRID_WIDTH);
+            const currentIdx = toIndex(x, y, gridWidth);
             if (Atomics.load(read, currentIdx) !== MATERIAL.Sand) continue;
 
             // calculate velocity
@@ -51,12 +48,12 @@ function tick(phaseCounter: number) {
             // substeps for velocity (keep stepping until hit)
             for (let _ = 1; _ <= Math.ceil(newV); _++) {
                 const nextY = newY + 1;
-                if (nextY >= GRID_HEIGHT) {
+                if (nextY >= gridHeight) {
                     stopped = true;
                     break;
                 }
 
-                const belowIdx = toIndex(newX, nextY, GRID_WIDTH);
+                const belowIdx = toIndex(newX, nextY, gridWidth);
                 if (
                     // is below empty previously?
                     Atomics.load(read, belowIdx) === MATERIAL.Empty &&
@@ -67,11 +64,11 @@ function tick(phaseCounter: number) {
                 } else {
                     // try diagonal
                     const dir = Math.random() < 0.5 ? 1 : -1;
-                    const diagIdx = toIndex(newX + dir, nextY, GRID_WIDTH);
+                    const diagIdx = toIndex(newX + dir, nextY, gridWidth);
 
                     if (
                         newX + dir >= 0 &&
-                        newX + dir < GRID_WIDTH &&
+                        newX + dir < gridWidth &&
                         Atomics.load(read, diagIdx) === MATERIAL.Empty &&
                         Atomics.load(write, diagIdx) === MATERIAL.Empty
                     ) {
@@ -84,7 +81,7 @@ function tick(phaseCounter: number) {
                 }
             }
 
-            const finalIdx = toIndex(newX, newY, GRID_WIDTH);
+            const finalIdx = toIndex(newX, newY, gridWidth);
             const isMoved = finalIdx !== currentIdx;
 
             // write sand to new position
@@ -97,8 +94,15 @@ function tick(phaseCounter: number) {
 
             if (isMoved) {
                 // write new dirty marks into dirtyWrite (next frame's read)
-                markTileAsDirty(dirtyWrite, x, y);
-                markTileAsDirty(dirtyWrite, newX, newY);
+                markTileAsDirty(dirtyWrite, x, y, tileSize, tileRows, tileCols);
+                markTileAsDirty(
+                    dirtyWrite,
+                    newX,
+                    newY,
+                    tileSize,
+                    tileRows,
+                    tileCols,
+                );
                 velocities[currentIdx] = 0;
             }
         }
@@ -121,6 +125,11 @@ onmessage = (e) => {
         shuffledX = shuffleArray(
             Array.from({ length: endX - startX }, (_, i) => startX + i),
         );
+        gridWidth = e.data.gridWidth;
+        gridHeight = e.data.gridHeight;
+        tileSize = e.data.tileSize;
+        tileRows = e.data.tileRows;
+        tileCols = e.data.tileCols;
     } else if (e.data.type === "tick") {
         tick(e.data.phaseCounter);
     }

@@ -1,9 +1,15 @@
 import type { TypedArray } from "pixi.js";
-import { GRID_WIDTH, TILE_COLS, TILE_ROWS, TILE_SIZE } from "./const";
 
-export function markTileAsDirty(arr: TypedArray, x: number, y: number) {
-    const tx = (x / TILE_SIZE) | 0;
-    const ty = (y / TILE_SIZE) | 0;
+export function markTileAsDirty(
+    arr: TypedArray,
+    x: number,
+    y: number,
+    tileSize: number,
+    tileRows: number,
+    tileCols: number,
+) {
+    const tx = (x / tileSize) | 0;
+    const ty = (y / tileSize) | 0;
 
     // const tileIdx = tx + ty * TILE_COLS;
     // arr[tileIdx] = 1;
@@ -13,8 +19,8 @@ export function markTileAsDirty(arr: TypedArray, x: number, y: number) {
         for (let dx = -1; dx <= 1; dx++) {
             const nx = tx + dx;
             const ny = ty + dy;
-            const tileIdx = toIndex(nx, ny, TILE_COLS);
-            if (nx >= 0 && nx < TILE_COLS && ny >= 0 && ny < TILE_ROWS) {
+            const tileIdx = toIndex(nx, ny, tileCols);
+            if (nx >= 0 && nx < tileCols && ny >= 0 && ny < tileRows) {
                 arr[tileIdx] = 1;
             }
         }

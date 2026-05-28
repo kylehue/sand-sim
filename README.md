@@ -1,5 +1,17 @@
-# Vue 3 + TypeScript + Vite
+# Sand Simulation
 
-This template should help get you started developing with Vue 3 and TypeScript in Vite. The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+A simple CPU-based falling sand simulation written in TypeScript.
 
-Learn more about the recommended Project Setup and IDE Support in the [Vue Docs TypeScript Guide](https://vuejs.org/guide/typescript/overview.html#project-setup).
+This project is mainly a performance/stress test for:
+
+- Multithreaded cellular automata
+- SharedArrayBuffer usage
+- Rendering strategies
+- Large pixel grids
+- Worker partitioning
+
+## Controls
+
+- Left click: place sand
+- Mid click: place stationary object
+- Right click: erase
